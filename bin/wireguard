@@ -12,6 +12,7 @@ Usage:
   wireguard delete PROFILE
   wireguard PROFILE on|off|status
   wireguard PROFILE routes [CIDR ...]
+  wireguard --completion bash|zsh
 
 Pass CIDRs to configure split tunneling for a profile with one peer.
 Run "routes" without CIDRs to print the profile's AllowedIPs.
@@ -23,11 +24,91 @@ die() {
     exit 1
 }
 
+valid_profile_name() {
+    [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]
+}
+
 check_name() {
-    [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] ||
+    valid_profile_name "$1" ||
         die 'Profile names must be 1-32 characters, begin with a lowercase letter or digit, and use only lowercase letters, digits, underscores, and hyphens.'
     case $1 in
         import|list|rename|delete|help) die "Reserved profile name: $1" ;;
+    esac
+}
+
+complete_profiles() {
+    local file name
+    [[ $profiles == /* && ! -L $profiles ]] || return 0
+    for file in "$profiles"/*.conf; do
+        [[ -f $file && ! -L $file ]] || continue
+        name=${file##*/}
+        name=${name%.conf}
+        if valid_profile_name "$name"; then printf '%s\n' "$name"; fi
+    done
+}
+
+complete_arguments() {
+    local position=$1 first=$2
+    case $position:$first in
+        1:*)
+            printf '%s\n' import list rename delete --help --completion
+            complete_profiles
+            ;;
+        2:rename|2:delete) complete_profiles ;;
+        2:--completion) printf '%s\n' bash zsh ;;
+        2:*)
+            if valid_profile_name "$first" &&
+                [[ -f $profiles/$first.conf && ! -L $profiles/$first.conf ]]; then
+                printf '%s\n' on off status routes
+            fi
+            ;;
+        3:import) printf '%s\n' :files ;;
+        4:import) printf '%s\n' --routes ;;
+    esac
+}
+
+completion_script() {
+    case $1 in
+        bash)
+            cat <<'BASH'
+_wireguard_complete() {
+    local candidates candidate current
+    COMPREPLY=()
+    current=${COMP_WORDS[COMP_CWORD]}
+    candidates=$(wireguard --complete "$COMP_CWORD" "${COMP_WORDS[1]:-}") || return
+    # Leave file paths to Readline so it handles quoting and directory separators.
+    if [[ $candidates == :files ]]; then
+        return 0
+    fi
+    while IFS= read -r candidate; do
+        if [[ -n $candidate && $candidate == "$current"* ]]; then COMPREPLY+=("$candidate "); fi
+    done <<< "$candidates"
+    # Keep unmatched arguments unchanged and suppress the filename fallback.
+    [[ ${COMPREPLY[0]+set} ]] || COMPREPLY=("$current")
+}
+complete -o default -o nospace -F _wireguard_complete wireguard
+BASH
+            ;;
+        zsh)
+            cat <<'ZSH'
+if (( ! $+functions[compdef] )); then
+    autoload -Uz compinit
+    compinit
+fi
+
+_wireguard_complete() {
+    local candidates
+    candidates=$(wireguard --complete "$((CURRENT - 1))" "${words[2]:-}") || return
+    if [[ $candidates == :files ]]; then
+        _files
+    elif [[ -n $candidates ]]; then
+        compadd -- "${(@f)candidates}"
+    fi
+}
+compdef _wireguard_complete wireguard
+ZSH
+            ;;
+        *) die 'Usage: wireguard --completion bash|zsh' ;;
     esac
 }
 
@@ -183,12 +264,22 @@ run_tunnel() {
     )
 }
 
+profiles="${XDG_CONFIG_HOME:-$HOME/.config}/wireguard-cli"
 case ${1:-} in
     ''|-h|--help|help) usage; exit 0 ;;
+    --completion)
+        [[ $# -eq 2 ]] || die 'Usage: wireguard --completion bash|zsh'
+        completion_script "$2"
+        exit
+        ;;
+    --complete)
+        [[ $# -eq 3 ]] || exit 1
+        complete_arguments "$2" "$3"
+        exit
+        ;;
 esac
 [[ $(/usr/bin/uname -s) == Darwin ]] || die 'This CLI requires macOS.'
 [[ $EUID -ne 0 ]] || die 'Run wireguard as your regular user. The on and off commands call sudo.'
-profiles="${XDG_CONFIG_HOME:-$HOME/.config}/wireguard-cli"
 [[ $profiles == /* ]] || die 'XDG_CONFIG_HOME must be an absolute path.'
 /bin/mkdir -p "$profiles"
 [[ ! -L $profiles && -O $profiles ]] || die 'The profile directory must be owned by your user and cannot be a symbolic link.'

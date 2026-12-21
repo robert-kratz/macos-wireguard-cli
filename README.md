@@ -31,6 +31,17 @@ git merge --ff-only origin/main
 ./install.sh
 ```
 
+## Enable Tab completion
+
+Add the line for your shell after its `PATH` setup.
+
+| Shell | Startup file | Line to add |
+| --- | --- | --- |
+| zsh | `~/.zshrc` | `source <(wireguard --completion zsh)` |
+| Bash | `~/.bashrc`, or `~/.bash_profile` for macOS login shells | `eval "$(wireguard --completion bash)"` |
+
+Open a new terminal and press **Tab** after `wireguard ` for commands and saved profiles. Completion also works for profile actions, the source profile in `rename` and `delete`, the configuration path in `import`, and the `--routes` flag. Enter new profile names and CIDRs directly.
+
 ## Connect to a home network
 
 In a FRITZ!Box, open **Internet → Permit Access → VPN (WireGuard)**, create a connection for a single device, and download the configuration file. Replace `192.168.10.0/24` with your home network's subnet.
@@ -61,7 +72,7 @@ Profile names contain 1–32 characters. Start with a lowercase ASCII letter or 
 
 ## Test and contribute
 
-Run `./tests/smoke.sh` on macOS to test installation, profile management, split-route configuration, file permissions, and concurrent imports. The smoke test uses temporary profiles and runs without administrator access. See [CONTRIBUTIONS.md](CONTRIBUTIONS.md) for development and reporting guidelines.
+Run `./tests/smoke.sh` on macOS to test installation, profile management, split-route configuration, file permissions, concurrent imports, and completion candidates. The smoke test uses temporary profiles and runs without administrator access. See [CONTRIBUTIONS.md](CONTRIBUTIONS.md) for development and reporting guidelines.
 
 ## License
 

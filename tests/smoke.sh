@@ -42,6 +42,27 @@ reject home routes 192.168.10.0/40
 
 "$cli" import work "$tmp/export.conf"
 [[ $("$cli" work routes) == '0.0.0.0/0, ::/0' ]]
+[[ $("$cli" --complete 1 '') == $'import\nlist\nrename\ndelete\n--help\n--completion\nhome\nwork' ]]
+[[ $("$cli" --complete 2 home) == $'on\noff\nstatus\nroutes' ]]
+[[ $("$cli" --complete 2 rename) == $'home\nwork' ]]
+[[ $("$cli" --complete 2 delete) == $'home\nwork' ]]
+[[ $("$cli" --complete 2 import) == '' ]]
+[[ $("$cli" --complete 3 import) == ':files' ]]
+[[ $("$cli" --complete 4 import) == '--routes' ]]
+[[ $("$cli" --complete 5 import) == '' ]]
+[[ $(XDG_CONFIG_HOME="$tmp/absent" "$cli" --complete 1 '') == $'import\nlist\nrename\ndelete\n--help\n--completion' ]]
+[[ ! -e $tmp/absent ]]
+PATH="$tmp/bin:$PATH" /bin/bash -ec '
+    eval "$(wireguard --completion bash)"
+    COMP_WORDS=(wireguard home st)
+    COMP_CWORD=2
+    _wireguard_complete
+    [[ "${COMPREPLY[0]}" == "status " ]]
+'
+PATH="$tmp/bin:$PATH" ZDOTDIR="$tmp" /bin/zsh -fec '
+    source <(wireguard --completion zsh)
+    [[ $_comps[wireguard] == _wireguard_complete ]]
+'
 grep -qF 'Address = 192.168.10.200/24, fd20::200/64' "$profiles/work.conf"
 "$cli" work routes 10.2.0.0/16
 [[ $("$cli" work routes) == '10.2.0.0/16' ]]
