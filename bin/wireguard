@@ -1,0 +1,288 @@
+#!/bin/bash
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+usage() {
+    cat <<'HELP'
+Usage:
+  wireguard import PROFILE FILE [--routes CIDR ...]
+  wireguard list
+  wireguard rename PROFILE NEW_NAME
+  wireguard delete PROFILE
+  wireguard PROFILE on|off|status
+  wireguard PROFILE routes [CIDR ...]
+
+Pass CIDRs to configure split tunneling for a profile with one peer.
+Run "routes" without CIDRs to print the profile's AllowedIPs.
+HELP
+}
+
+die() {
+    printf 'wireguard: %s\n' "$*" >&2
+    exit 1
+}
+
+check_name() {
+    [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] ||
+        die 'Profile names must be 1-32 characters, begin with a lowercase letter or digit, and use only lowercase letters, digits, underscores, and hyphens.'
+    case $1 in
+        import|list|rename|delete|help) die "Reserved profile name: $1" ;;
+    esac
+}
+
+require_profile() {
+    check_name "$1"
+    config="$profiles/$1.conf"
+    [[ -f $config && ! -L $config ]] || die "Profile not found: $1"
+}
+
+interface_name() {
+    local digest
+    digest=$(printf '%s\n%s\n' "$profiles" "$1" | /usr/bin/shasum -a 256)
+    printf 'wgc%.12s\n' "$digest"
+}
+
+active_interface() {
+    local runtime interface
+    runtime=$(interface_name "$1") || return 1
+    runtime="/var/run/wireguard/$runtime.name"
+    [[ -r $runtime ]] || return 1
+    IFS= read -r interface < "$runtime" || [[ -n $interface ]] || return 1
+    [[ $interface =~ ^utun[0-9]+$ && -S /var/run/wireguard/$interface.sock ]] || return 1
+    /sbin/ifconfig "$interface" >/dev/null 2>&1 || return 1
+    printf '%s\n' "$interface"
+}
+
+require_inactive() {
+    if active_interface "$1" >/dev/null; then
+        die "Turn off the profile first: wireguard $1 off"
+    fi
+}
+
+route_list() {
+    /usr/bin/perl -MSocket=AF_INET,AF_INET6,inet_pton -e '
+        my @routes;
+        for my $route (@ARGV) {
+            my ($ip, $prefix) = $route =~ /\A([0-9a-fA-F:.]+)\/([1-9][0-9]{0,2})\z/;
+            die "Invalid CIDR: $route\n" unless defined $ip;
+            my $family = index($ip, ":") >= 0 ? AF_INET6 : AF_INET;
+            my $packed = inet_pton($family, $ip);
+            die "Invalid CIDR: $route\n" unless defined($packed) && $prefix <= length($packed) * 8;
+            my $bits = unpack("B*", $packed);
+            die "CIDR must use a network address: $route\n" if substr($bits, $prefix) =~ /1/;
+            push @routes, $route;
+        }
+        print join(", ", @routes);
+    ' -- "$@"
+}
+
+write_config() {
+    local source=$1 destination=$2 routes=${3:-}
+    /usr/bin/awk -v routes="$routes" '
+        function fail(message) {
+            failed = 1
+            printf "wireguard: config line %d: %s\n", NR, message > "/dev/stderr"
+            exit 1
+        }
+        function trim(text) {
+            sub(/^[[:space:]]+/, "", text)
+            sub(/[[:space:]]+$/, "", text)
+            return text
+        }
+        function host_addresses(value, addresses, count, i, address, result) {
+            count = split(value, addresses, ",")
+            for (i = 1; i <= count; i++) {
+                address = trim(addresses[i])
+                sub(/\/[0-9]+$/, "", address)
+                result = result (i > 1 ? ", " : "") address (index(address, ":") ? "/128" : "/32")
+            }
+            return result
+        }
+        {
+            sub(/#.*/, "")
+            line = trim($0)
+            if (line == "") next
+            lower = tolower(line)
+            if (lower == "[interface]" && section == "") {
+                section = "interface"
+                print "[Interface]"
+                next
+            }
+            if (lower == "[peer]" && section != "") {
+                if (section == "peer" && !public_key) fail("Missing PublicKey.")
+                section = "peer"
+                peers++
+                public_key = 0
+                print "\n[Peer]"
+                next
+            }
+            separator = index(line, "=")
+            if (!separator || section == "") fail("Expected a WireGuard setting.")
+            key = trim(substr(line, 1, separator - 1))
+            lower = tolower(key)
+            value = trim(substr(line, separator + 1))
+            if (value == "") fail("Empty value.")
+            if (section == "interface") {
+                if (lower !~ /^(privatekey|address|listenport|dns|mtu|table|saveconfig)$/)
+                    fail("Unsupported interface setting.")
+                if (lower == "privatekey") private_key++
+                if (lower == "saveconfig" && value != "false")
+                    fail("SaveConfig must be false.")
+                if (lower == "table" && value !~ /^(auto|main|off)$/)
+                    fail("On macOS, Table must be auto, main, or off.")
+                if (routes != "" && lower ~ /^(dns|table)$/) next
+                if (routes != "" && lower == "address") value = host_addresses(value)
+            } else {
+                if (lower !~ /^(publickey|presharedkey|allowedips|endpoint|persistentkeepalive)$/)
+                    fail("Unsupported peer setting.")
+                if (lower == "publickey") public_key = 1
+                if (routes != "" && lower == "allowedips") next
+            }
+            if (lower ~ /^(privatekey|publickey|presharedkey)$/ &&
+                (length(value) != 44 || value !~ /^[A-Za-z0-9+\/]+=$/))
+                fail("Invalid WireGuard key format.")
+            print key " = " value
+        }
+        END {
+            if (failed) exit 1
+            if (private_key != 1 || !peers || !public_key)
+                fail("Expected one PrivateKey and at least one peer with a PublicKey.")
+            if (routes != "" && peers != 1) fail("Split tunneling requires exactly one peer.")
+            if (routes != "") print "AllowedIPs = " routes
+        }
+    ' < "$source" > "$destination"
+}
+
+stage_config() {
+    staging=$(/usr/bin/mktemp -d "$profiles/.stage.XXXXXXXX")
+    trap '/bin/rm -rf -- "$staging"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    staged_config="$staging/$(interface_name "$1").conf"
+}
+
+run_tunnel() {
+    local action=$1 name=$2 backend_path wg_quick runtime
+    backend_path="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    wg_quick=$(PATH="$backend_path" command -v wg-quick) ||
+        die 'wg-quick not found. Run brew install wireguard-tools.'
+    stage_config "$name"
+    write_config "$config" "$staged_config"
+    runtime="/var/run/wireguard/${staged_config##*/}"
+    runtime="${runtime%.conf}.name"
+    (
+        umask 022
+        /usr/bin/sudo -- /usr/bin/env -i PATH="$backend_path" /bin/bash -c '
+            "$1" "$2" "$3" || exit $?
+            if [[ $2 == up ]] && ! /bin/chmod 644 "$4"; then
+                "$1" down "$3"
+                exit 1
+            fi
+        ' wireguard "$wg_quick" "$action" "$staged_config" "$runtime" 9>&-
+    )
+}
+
+case ${1:-} in
+    ''|-h|--help|help) usage; exit 0 ;;
+esac
+[[ $(/usr/bin/uname -s) == Darwin ]] || die 'This CLI requires macOS.'
+[[ $EUID -ne 0 ]] || die 'Run wireguard as your regular user. The on and off commands call sudo.'
+profiles="${XDG_CONFIG_HOME:-$HOME/.config}/wireguard-cli"
+[[ $profiles == /* ]] || die 'XDG_CONFIG_HOME must be an absolute path.'
+/bin/mkdir -p "$profiles"
+[[ ! -L $profiles && -O $profiles ]] || die 'The profile directory must be owned by your user and cannot be a symbolic link.'
+/bin/chmod 700 "$profiles"
+profiles=$(cd "$profiles" && pwd -P)
+exec 9> "$profiles/.lock"
+/usr/bin/lockf -t 20 9 || die 'The profiles are busy. Try again.'
+
+case $1 in
+    import)
+        [[ $# -ge 3 ]] || die 'Usage: wireguard import PROFILE FILE [--routes CIDR ...]'
+        name=$2
+        source=$3
+        shift 3
+        check_name "$name"
+        [[ -f $source && -r $source ]] || die 'Cannot read the configuration file.'
+        config="$profiles/$name.conf"
+        [[ ! -e $config && ! -L $config ]] || die "Profile already exists: $name"
+        routes=
+        if [[ $# -gt 0 ]]; then
+            [[ $1 == --routes && $# -ge 2 ]] || die 'Expected --routes CIDR ...'
+            shift
+            routes=$(route_list "$@")
+        fi
+        stage_config "$name"
+        write_config "$source" "$staged_config" "$routes"
+        /bin/mv -- "$staged_config" "$config"
+        printf 'Imported %s.\n' "$name"
+        ;;
+    list)
+        [[ $# -eq 1 ]] || die 'Usage: wireguard list'
+        shopt -s nullglob
+        for config in "$profiles"/*.conf; do
+            name=${config##*/}
+            name=${name%.conf}
+            if interface=$(active_interface "$name"); then
+                printf '%s\ton (%s)\n' "$name" "$interface"
+            else
+                printf '%s\toff\n' "$name"
+            fi
+        done
+        ;;
+    rename)
+        [[ $# -eq 3 ]] || die 'Usage: wireguard rename PROFILE NEW_NAME'
+        require_profile "$2"
+        check_name "$3"
+        require_inactive "$2"
+        target="$profiles/$3.conf"
+        [[ ! -e $target && ! -L $target ]] || die "Profile already exists: $3"
+        /bin/mv -- "$config" "$target"
+        printf 'Renamed %s to %s.\n' "$2" "$3"
+        ;;
+    delete)
+        [[ $# -eq 2 ]] || die 'Usage: wireguard delete PROFILE'
+        require_profile "$2"
+        require_inactive "$2"
+        /bin/rm -- "$config"
+        printf 'Deleted %s.\n' "$2"
+        ;;
+    *)
+        [[ $# -ge 2 ]] || die 'Usage: wireguard PROFILE on|off|status|routes'
+        name=$1
+        action=$2
+        shift 2
+        require_profile "$name"
+        case $action in
+            on|off|status)
+                [[ $# -eq 0 ]] || die "Usage: wireguard PROFILE $action"
+                interface=$(active_interface "$name") || interface=
+                case $action in
+                    on) if [[ -z $interface ]]; then run_tunnel up "$name"; fi ;;
+                    off) if [[ -n $interface ]]; then run_tunnel down "$name"; fi ;;
+                esac
+                if interface=$(active_interface "$name"); then
+                    printf '%s: on (%s)\n' "$name" "$interface"
+                    [[ $action != off ]] || die 'The tunnel interface is still active.'
+                else
+                    printf '%s: off\n' "$name"
+                    [[ $action != on ]] || die 'The tunnel interface is inactive.'
+                fi
+                ;;
+            routes)
+                if [[ $# -eq 0 ]]; then
+                    /usr/bin/awk 'tolower($0) ~ /^allowedips[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, ""); print }' "$config"
+                else
+                    require_inactive "$name"
+                    routes=$(route_list "$@")
+                    stage_config "$name"
+                    write_config "$config" "$staged_config" "$routes"
+                    /bin/mv -- "$staged_config" "$config"
+                    printf '%s: %s\n' "$name" "$routes"
+                fi
+                ;;
+            *) die "Unknown command: $action" ;;
+        esac
+        ;;
+esac
